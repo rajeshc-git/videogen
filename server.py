@@ -37,7 +37,9 @@ from minimax_h3_bridge import (
     prepare_image_for_minimax,
     prepare_9_16_image,
     upload_image_to_comfy,
+    upload_video_to_comfy,
     build_minimax_h3_prompt,
+    build_minimax_h3_r2v_prompt,
     COMFY_URL,
     COMFY_HOST,
     SHARED_OUTPUT_PATH,
@@ -45,11 +47,18 @@ from minimax_h3_bridge import (
 )
 import re
 from downloader import start_model_download, get_download_status, cancel_download
+from safety_guard import (
+    get_safety_snapshot,
+    check_preflight_safety,
+    check_live_danger,
+    emergency_abort_comfy,
+    POST_GEN_UNLOAD_RAM_THRESHOLD_GB,
+)
 
-def cleanup_job_uploads(job_id: str, comfy_filename: Optional[str] = None):
+def cleanup_job_uploads(job_id: str, comfy_filename: Optional[str] = None, comfy_video_filename: Optional[str] = None):
     """
-    Immediately deletes temporary raw and formatted uploaded images from uploads/
-    and any uploaded image from ComfyUI input directory once generation finishes.
+    Immediately deletes temporary raw and formatted uploaded media from uploads/
+    and any uploaded media from ComfyUI input directory once generation finishes.
     """
     # 1. Clean from uploads/ directory
     for f in glob.glob(os.path.join(UPLOADS_DIR, f"{job_id}_*")):
@@ -64,6 +73,8 @@ def cleanup_job_uploads(job_id: str, comfy_filename: Optional[str] = None):
         patterns = [f"*{job_id}*"]
         if comfy_filename:
             patterns.append(os.path.basename(comfy_filename))
+        if comfy_video_filename:
+            patterns.append(os.path.basename(comfy_video_filename))
         for pat in patterns:
             for f in glob.glob(os.path.join(SHARED_INPUT_PATH, pat)):
                 try:
@@ -100,8 +111,9 @@ os.makedirs(UPLOADS_DIR, exist_ok=True)
 os.makedirs(OUTPUTS_DIR, exist_ok=True)
 os.makedirs(STATIC_DIR, exist_ok=True)
 
-# Active generation jobs state
+# Active generation jobs state & single-job ComfyUI queue lock
 jobs = {}
+generation_semaphore = asyncio.Semaphore(1)
 
 @app.on_event("startup")
 async def attach_log_filter():
@@ -114,10 +126,12 @@ async def get_system_status():
     comfy = check_comfy_online()
     models = check_models_status()
     download = get_download_status()
+    safety = get_safety_snapshot()
     return {
         "comfy": comfy,
         "models": models,
-        "download": download
+        "download": download,
+        "safety": safety,
     }
 
 @app.post("/api/models/download")
@@ -133,6 +147,7 @@ async def cancel_model_download():
 async def generate_video(
     background_tasks: BackgroundTasks,
     image: Optional[UploadFile] = File(None),
+    video: Optional[UploadFile] = File(None),
     prompt: str = Form(""),
     duration: int = Form(5),
     aspect_ratio: str = Form("original"),
@@ -140,9 +155,34 @@ async def generate_video(
     generation_type: str = Form("i2v")
 ):
     job_id = str(uuid.uuid4())[:8]
+    formatted_img_path = None
+    uploaded_video_path = None
 
+    if generation_type in ("v2v", "v2v_character"):
+        if video is not None and getattr(video, "filename", None):
+            safe_vid_name = os.path.basename(video.filename)
+            uploaded_video_path = os.path.join(UPLOADS_DIR, f"{job_id}_video_{safe_vid_name}")
+            with open(uploaded_video_path, "wb") as f:
+                shutil.copyfileobj(video.file, f)
+
+        if generation_type == "v2v_character" and image is not None and getattr(image, "filename", None):
+            raw_img_path = os.path.join(UPLOADS_DIR, f"{job_id}_char_{os.path.basename(image.filename)}")
+            with open(raw_img_path, "wb") as f:
+                shutil.copyfileobj(image.file, f)
+            formatted_img_path = os.path.join(UPLOADS_DIR, f"{job_id}_char_formatted.png")
+            prepare_image_for_minimax(raw_img_path, formatted_img_path, aspect_ratio="original")
+
+        if aspect_ratio == "9:16":
+            target_w, target_h = 768, 1344
+        elif aspect_ratio == "1:1":
+            target_w, target_h = 960, 960
+        else:
+            target_w, target_h = 1344, 768
+            aspect_ratio = "16:9"
+        mode_label = "Video-to-Video Character Replace" if generation_type == "v2v_character" else "Video-to-Video"
+        aspect_desc = f"{mode_label} {aspect_ratio} ({target_w}x{target_h})"
     # Strict isolation: if generation_type is 't2v', NEVER process or attach any input image
-    if generation_type != "t2v" and image is not None and getattr(image, "filename", None):
+    elif generation_type != "t2v" and image is not None and getattr(image, "filename", None):
         raw_img_path = os.path.join(UPLOADS_DIR, f"{job_id}_raw_{image.filename}")
         with open(raw_img_path, "wb") as f:
             shutil.copyfileobj(image.file, f)
@@ -178,21 +218,47 @@ async def generate_video(
         "created_at": time.time()
     }
 
-    background_tasks.add_task(run_generation_task, job_id, formatted_img_path, prompt, duration, aspect_ratio, target_w, target_h, mode)
+    background_tasks.add_task(
+        run_generation_task,
+        job_id,
+        formatted_img_path,
+        prompt,
+        duration,
+        aspect_ratio,
+        target_w,
+        target_h,
+        mode,
+        generation_type,
+        uploaded_video_path,
+    )
     return {"job_id": job_id, "status": "queued", "resolution": f"{target_w}x{target_h}"}
 
-async def run_generation_task(job_id: str, formatted_image_path: Optional[str], prompt: str, duration: int, aspect_ratio: str, target_w: int, target_h: int, mode: str):
+async def run_generation_task(
+    job_id: str,
+    formatted_image_path: Optional[str],
+    prompt: str,
+    duration: int,
+    aspect_ratio: str,
+    target_w: int,
+    target_h: int,
+    mode: str,
+    generation_type: str = "i2v",
+    source_video_path: Optional[str] = None,
+):
     job = jobs[job_id]
     models_stat = check_models_status()
     comfy_stat = check_comfy_online()
     comfy_filename = None
+    comfy_video_filename = None
     task_start_time = time.time()
+    is_r2v = generation_type in ("v2v", "v2v_character")
+    required_ready = models_stat.get("r2v_ready", False) if is_r2v else models_stat["all_ready"]
 
     try:
         # If models are not yet downloaded or user requested preview/demo mode
-        if not models_stat["all_ready"] or mode == "demo":
+        if not required_ready or mode == "demo":
             job["status"] = "processing"
-            job["step"] = f"Simulating MiniMax H3 8-step diffusion ({aspect_ratio})..."
+            job["step"] = f"Simulating MiniMax H3 diffusion ({aspect_ratio})..."
             job["progress"] = 15
 
             # Render video with audio using FFmpeg & test frames
@@ -208,7 +274,20 @@ async def run_generation_task(job_id: str, formatted_image_path: Optional[str], 
             job["progress"] = 85
             await asyncio.sleep(0.5)
 
-            if formatted_image_path and os.path.exists(formatted_image_path):
+            if source_video_path and os.path.exists(source_video_path):
+                cmd = [
+                    "ffmpeg", "-y",
+                    "-i", source_video_path,
+                    "-vf", f"scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2",
+                    "-c:v", "libx264",
+                    "-pix_fmt", "yuv420p",
+                    "-c:a", "aac",
+                    "-b:a", "192k",
+                    "-t", str(duration),
+                    "-movflags", "+faststart",
+                    out_video_path
+                ]
+            elif formatted_image_path and os.path.exists(formatted_image_path):
                 cmd = [
                     "ffmpeg", "-y",
                     "-loop", "1",
@@ -256,168 +335,236 @@ async def run_generation_task(job_id: str, formatted_image_path: Optional[str], 
                 job["error"] = f"FFmpeg error: {res.stderr[:200]}"
                 return
 
-        # Real ComfyUI execution when models are ready
-        job["status"] = "processing"
-        if formatted_image_path and os.path.exists(formatted_image_path):
-            job["step"] = "Uploading image to ComfyUI..."
-            job["progress"] = 10
-            comfy_filename = upload_image_to_comfy(formatted_image_path)
-        else:
-            job["step"] = "Preparing Text-to-Video prompt conditioning..."
-            job["progress"] = 15
-            comfy_filename = None
+        # Real ComfyUI execution when models are ready (serialized to prevent concurrent OOM crashes)
+        if generation_semaphore.locked():
+            job["step"] = "Queued safely — waiting for active ComfyUI job to finish..."
 
-        clean_prompt = prepare_prompt_for_minimax(prompt)
-        mode_prefix = "T2V" if not comfy_filename else "I2V"
-        job_prefix = f"VidGen_{mode_prefix}_{job_id}"
-        prompt_workflow = build_minimax_h3_prompt(
-            comfy_filename, 
-            clean_prompt, 
-            duration_sec=duration, 
-            width=target_w, 
-            height=target_h,
-            filename_prefix=job_prefix
-        )
+        async with generation_semaphore:
+            safe_ok, safe_err, _ = check_preflight_safety(COMFY_URL)
+            if not safe_ok:
+                raise Exception(safe_err)
 
-        client_id = str(uuid.uuid4())
-        payload = {"prompt": prompt_workflow, "client_id": client_id}
+            job["status"] = "processing"
+            clean_prompt = prepare_prompt_for_minimax(prompt)
 
-        job["step"] = "Submitting MiniMax H3 workflow to ComfyUI Engine..."
-        job["progress"] = 20
+            if is_r2v:
+                if not source_video_path or not os.path.exists(source_video_path):
+                    raise Exception("Source video file is required for Video-to-Video mode.")
+                job["step"] = "Uploading reference video to ComfyUI..."
+                job["progress"] = 10
+                comfy_video_filename = upload_video_to_comfy(source_video_path)
 
-        r = requests.post(f"{COMFY_URL}/prompt", json=payload, timeout=10)
-        if r.status_code != 200:
-            raise Exception(f"ComfyUI prompt error: {r.text}")
+                if generation_type == "v2v_character" and formatted_image_path and os.path.exists(formatted_image_path):
+                    job["step"] = "Uploading character reference image to ComfyUI..."
+                    job["progress"] = 15
+                    comfy_filename = upload_image_to_comfy(formatted_image_path)
 
-        prompt_id = r.json().get("prompt_id")
-        job["prompt_id"] = prompt_id
-        job["step"] = "ComfyUI pipeline queued. Waiting for worker..."
+                mode_prefix = "V2VC" if comfy_filename else "V2V"
+                job_prefix = f"VidGen_{mode_prefix}_{job_id}"
+                prompt_workflow = build_minimax_h3_r2v_prompt(
+                    uploaded_video_filename=comfy_video_filename,
+                    uploaded_image_filename=comfy_filename,
+                    prompt_text=clean_prompt,
+                    duration_sec=duration,
+                    width=target_w,
+                    height=target_h,
+                    filename_prefix=job_prefix,
+                )
+            else:
+                if formatted_image_path and os.path.exists(formatted_image_path):
+                    job["step"] = "Uploading image to ComfyUI..."
+                    job["progress"] = 10
+                    comfy_filename = upload_image_to_comfy(formatted_image_path)
+                else:
+                    job["step"] = "Preparing Text-to-Video prompt conditioning..."
+                    job["progress"] = 15
+                    comfy_filename = None
 
-        # Node descriptions for accurate, real-time progress updates
-        node_stage_map = {
-            "1": ("Loading source image...", 5),
-            "2": ("Loading MiniMax H3 Diffusion model...", 8),
-            "3": ("Loading Qwen3-VL 32B Multimodal Encoder...", 10),
-            "4": ("Preparing Video VAE...", 12),
-            "5": ("Preparing Audio VAE...", 13),
-            "6": ("Attaching Turbo 8-Step LoRA...", 14),
-            "7": ("Encoding Image & Multilingual Prompt (Qwen3-VL)...", 18),
-            "8": ("Configuring Euler sampler...", 20),
-            "9": ("Configuring noise scheduler...", 21),
-            "10": ("Configuring BasicGuider...", 22),
-            "11": ("Generating seed noise...", 23),
-            "12": ("MiniMax H3 Diffusion Denoising...", 25),
-            "13": ("Decoding Video Frames (Video VAE)...", 88),
-            "14": ("Decoding Stereo Audio Latents (Audio VAE)...", 93),
-            "15": ("Assembling Video + Native Audio Streams...", 96),
-            "16": ("Finalizing & Saving MP4 to disk...", 98),
-        }
+                mode_prefix = "T2V" if not comfy_filename else "I2V"
+                job_prefix = f"VidGen_{mode_prefix}_{job_id}"
+                prompt_workflow = build_minimax_h3_prompt(
+                    comfy_filename,
+                    clean_prompt,
+                    duration_sec=duration,
+                    width=target_w,
+                    height=target_h,
+                    filename_prefix=job_prefix
+                )
 
-        # Connect to ComfyUI WebSocket to track 100% accurate real-time progress
-        ws_url = f"ws://{COMFY_HOST}/ws?clientId={client_id}"
-        async with websockets.connect(ws_url) as ws:
-            while True:
-                msg = await ws.recv()
-                if isinstance(msg, str):
-                    data = json.loads(msg)
-                    mtype = data.get("type")
-                    if mtype == "progress":
-                        val = data.get("data", {}).get("value", 0)
-                        max_val = data.get("data", {}).get("max", 8)
-                        pct = int(24 + (val / max(1, max_val)) * 62)
-                        job["progress"] = min(86, pct)
-                        job["step"] = f"MiniMax H3 Denoising: Step {val}/{max_val} ({pct}%)"
-                    elif mtype == "executing":
-                        node = str(data.get("data", {}).get("node"))
-                        if node == "None" or node is None:
-                            if job["progress"] > 70:
-                                break
-                        elif node in node_stage_map:
-                            stage_text, stage_pct = node_stage_map[node]
-                            if stage_pct > job["progress"]:
-                                job["progress"] = stage_pct
-                            job["step"] = stage_text
+            client_id = str(uuid.uuid4())
+            payload = {"prompt": prompt_workflow, "client_id": client_id}
 
-        # Fetch final video by querying ComfyUI's exact history for this prompt_id
-        job["step"] = "Finalizing video delivery..."
-        job["progress"] = 99
+            job["step"] = "Submitting MiniMax H3 workflow to ComfyUI Engine..."
+            job["progress"] = 20
 
-        exact_video_path = None
-        dest_filename = None
+            r = requests.post(f"{COMFY_URL}/prompt", json=payload, timeout=10)
+            if r.status_code != 200:
+                raise Exception(f"ComfyUI prompt error: {r.text}")
 
-        # 1. Direct query of ComfyUI /history/{prompt_id} (retry up to 30 times with 0.5s pause to allow MP4 muxing to complete)
-        for _ in range(30):
-            try:
-                h_res = requests.get(f"{COMFY_URL}/history/{prompt_id}", timeout=2)
-                if h_res.status_code == 200:
-                    h_data = h_res.json()
-                    if prompt_id in h_data:
-                        prompt_entry = h_data[prompt_id]
-                        p_outputs = prompt_entry.get("outputs", {})
-                        for n_id, n_out in p_outputs.items():
-                            media_items = n_out.get("videos", []) + n_out.get("images", [])
-                            for itm in media_items:
-                                fn = itm.get("filename")
-                                sub = itm.get("subfolder", "")
-                                if fn and fn.lower().endswith((".mp4", ".webm", ".mkv")):
-                                    cand = os.path.join(SHARED_OUTPUT_PATH, sub, fn)
-                                    if os.path.exists(cand) and os.path.getsize(cand) > 1024:
-                                        exact_video_path = cand
-                                        dest_filename = fn
-                                        break
-                        if exact_video_path:
-                            break
-            except Exception:
-                pass
-            await asyncio.sleep(0.5)
-
-        # 2. Search on disk for this job's unique prefix (prevents returning previous videos)
-        if not exact_video_path:
-            job_matches = glob.glob(os.path.join(SHARED_OUTPUT_PATH, "**", f"*{job_id}*.*"), recursive=True)
-            if job_matches:
-                exact_video_path = max(job_matches, key=os.path.getmtime)
-                dest_filename = os.path.basename(exact_video_path)
-
-        # 3. Safe fallback: only check video files created/modified during this active job
-        if not exact_video_path:
-            recent_vids = [
-                p for p in glob.glob(os.path.join(SHARED_OUTPUT_PATH, "**", "*.*"), recursive=True)
-                if p.lower().endswith((".mp4", ".webm", ".mkv")) and os.path.getmtime(p) >= job["created_at"] - 3.0
-            ]
-            if recent_vids:
-                exact_video_path = max(recent_vids, key=os.path.getmtime)
-                dest_filename = os.path.basename(exact_video_path)
-
-        if exact_video_path and os.path.exists(exact_video_path):
-            dest_path = os.path.join(OUTPUTS_DIR, dest_filename)
-            try:
-                shutil.copy2(exact_video_path, dest_path)
-            except Exception:
-                pass
-            job["status"] = "completed"
-            job["progress"] = 100
-            job["step"] = "Complete! Video generated with native stereo audio."
-            job["video_url"] = f"/api/videos/{dest_filename}"
-            job["filename"] = dest_filename
+            prompt_id = r.json().get("prompt_id")
             job["prompt_id"] = prompt_id
-            job["generation_time"] = round(time.time() - task_start_time, 1)
+            job["step"] = "ComfyUI pipeline queued. Waiting for worker..."
 
-            # Free temporary cache from RAM, but KEEP model weights resident in VRAM for instant subsequent generations!
-            try:
-                requests.post(f"{COMFY_URL}/free", json={"unload_models": False, "free_memory": True}, timeout=3)
-            except Exception:
-                pass
-        else:
-            raise Exception("Video file not found in ComfyUI output directory.")
+            # Node descriptions for accurate, real-time progress updates
+            node_stage_map = {
+                "1": ("Loading source/character image...", 5),
+                "17": ("Loading reference video...", 6),
+                "18": ("Extracting video frames & audio...", 7),
+                "2": ("Loading MiniMax H3 Diffusion model...", 8),
+                "3": ("Loading Qwen3-VL 32B Multimodal Encoder...", 10),
+                "4": ("Preparing Video VAE...", 12),
+                "5": ("Preparing Audio VAE...", 13),
+                "6": ("Attaching Turbo LoRA...", 14),
+                "7": ("Encoding Image & Multilingual Prompt (Qwen3-VL)...", 18),
+                "8": ("Configuring sampler...", 20),
+                "9": ("Configuring noise scheduler...", 21),
+                "10": ("Configuring BasicGuider...", 22),
+                "11": ("Generating seed noise...", 23),
+                "12": ("MiniMax H3 Diffusion Denoising...", 25),
+                "13": ("Decoding Video Frames (Video VAE)...", 88),
+                "14": ("Decoding Stereo Audio Latents (Audio VAE)...", 93),
+                "15": ("Assembling Video + Native Audio Streams...", 96),
+                "16": ("Finalizing & Saving MP4 to disk...", 98),
+            }
+
+            # Connect to ComfyUI WebSocket with live RAM/Thermal Safety Watchdog (zero GPU throttling)
+            ws_url = f"ws://{COMFY_HOST}/ws?clientId={client_id}"
+            safety_abort_reason = None
+            stop_watchdog = asyncio.Event()
+
+            async def _safety_watchdog(ws_conn):
+                nonlocal safety_abort_reason
+                while not stop_watchdog.is_set():
+                    await asyncio.sleep(2.5)
+                    if stop_watchdog.is_set():
+                        break
+                    snap = get_safety_snapshot(include_cpu_temp=False)
+                    danger = check_live_danger(snap)
+                    if danger:
+                        safety_abort_reason = danger
+                        emergency_abort_comfy(COMFY_URL, prompt_id)
+                        try:
+                            await ws_conn.close()
+                        except Exception:
+                            pass
+                        break
+
+            async with websockets.connect(ws_url) as ws:
+                watchdog_task = asyncio.create_task(_safety_watchdog(ws))
+                try:
+                    while True:
+                        msg = await ws.recv()
+                        if isinstance(msg, str):
+                            data = json.loads(msg)
+                            mtype = data.get("type")
+                            if mtype == "progress":
+                                val = data.get("data", {}).get("value", 0)
+                                max_val = data.get("data", {}).get("max", 8)
+                                pct = int(24 + (val / max(1, max_val)) * 62)
+                                job["progress"] = min(86, pct)
+                                job["step"] = f"MiniMax H3 Denoising: Step {val}/{max_val} ({pct}%)"
+                            elif mtype == "executing":
+                                node = str(data.get("data", {}).get("node"))
+                                if node == "None" or node is None:
+                                    if job["progress"] > 70:
+                                        break
+                                elif node in node_stage_map:
+                                    stage_text, stage_pct = node_stage_map[node]
+                                    if stage_pct > job["progress"]:
+                                        job["progress"] = stage_pct
+                                    job["step"] = stage_text
+                except Exception:
+                    if not safety_abort_reason:
+                        raise
+                finally:
+                    stop_watchdog.set()
+                    watchdog_task.cancel()
+
+            if safety_abort_reason:
+                raise Exception(f"Safety Guard: {safety_abort_reason}")
+
+            # Fetch final video by querying ComfyUI's exact history for this prompt_id
+            job["step"] = "Finalizing video delivery..."
+            job["progress"] = 99
+
+            exact_video_path = None
+            dest_filename = None
+
+            # 1. Direct query of ComfyUI /history/{prompt_id} (retry up to 30 times with 0.5s pause to allow MP4 muxing to complete)
+            for _ in range(30):
+                try:
+                    h_res = requests.get(f"{COMFY_URL}/history/{prompt_id}", timeout=2)
+                    if h_res.status_code == 200:
+                        h_data = h_res.json()
+                        if prompt_id in h_data:
+                            prompt_entry = h_data[prompt_id]
+                            p_outputs = prompt_entry.get("outputs", {})
+                            for n_id, n_out in p_outputs.items():
+                                media_items = n_out.get("videos", []) + n_out.get("images", [])
+                                for itm in media_items:
+                                    fn = itm.get("filename")
+                                    sub = itm.get("subfolder", "")
+                                    if fn and fn.lower().endswith((".mp4", ".webm", ".mkv")):
+                                        cand = os.path.join(SHARED_OUTPUT_PATH, sub, fn)
+                                        if os.path.exists(cand) and os.path.getsize(cand) > 1024:
+                                            exact_video_path = cand
+                                            dest_filename = fn
+                                            break
+                            if exact_video_path:
+                                break
+                except Exception:
+                    pass
+                await asyncio.sleep(0.5)
+
+            # 2. Search on disk for this job's unique prefix (prevents returning previous videos)
+            if not exact_video_path:
+                job_matches = glob.glob(os.path.join(SHARED_OUTPUT_PATH, "**", f"*{job_id}*.*"), recursive=True)
+                if job_matches:
+                    exact_video_path = max(job_matches, key=os.path.getmtime)
+                    dest_filename = os.path.basename(exact_video_path)
+
+            # 3. Safe fallback: only check video files created/modified during this active job
+            if not exact_video_path:
+                recent_vids = [
+                    p for p in glob.glob(os.path.join(SHARED_OUTPUT_PATH, "**", "*.*"), recursive=True)
+                    if p.lower().endswith((".mp4", ".webm", ".mkv")) and os.path.getmtime(p) >= job["created_at"] - 3.0
+                ]
+                if recent_vids:
+                    exact_video_path = max(recent_vids, key=os.path.getmtime)
+                    dest_filename = os.path.basename(exact_video_path)
+
+            if exact_video_path and os.path.exists(exact_video_path):
+                dest_path = os.path.join(OUTPUTS_DIR, dest_filename)
+                try:
+                    shutil.copy2(exact_video_path, dest_path)
+                except Exception:
+                    pass
+                job["status"] = "completed"
+                job["progress"] = 100
+                job["step"] = "Complete! Video generated with native stereo audio."
+                job["video_url"] = f"/api/videos/{dest_filename}"
+                job["filename"] = dest_filename
+                job["prompt_id"] = prompt_id
+                job["generation_time"] = round(time.time() - task_start_time, 1)
+
+                # Keep models in VRAM when RAM is healthy; unload only if free RAM is getting tight
+                try:
+                    post_snap = get_safety_snapshot(include_cpu_temp=False)
+                    need_unload = post_snap["free_ram_gb"] < POST_GEN_UNLOAD_RAM_THRESHOLD_GB
+                    requests.post(f"{COMFY_URL}/free", json={"unload_models": need_unload, "free_memory": True}, timeout=3)
+                except Exception:
+                    pass
+            else:
+                raise Exception("Video file not found in ComfyUI output directory.")
 
     except Exception as e:
         job["status"] = "failed"
         job["error"] = str(e)
         job["step"] = f"Error: {e}"
     finally:
-        # Immediately delete temporary raw and formatted uploaded images from uploads/
-        # and delete temporary uploaded image from ComfyUI input folder
-        cleanup_job_uploads(job_id, comfy_filename)
+        # Immediately delete temporary raw and formatted uploaded media from uploads/
+        # and delete temporary uploaded media from ComfyUI input folder
+        cleanup_job_uploads(job_id, comfy_filename, comfy_video_filename)
 
 @app.get("/api/progress/{job_id}")
 async def get_progress(job_id: str):
@@ -660,7 +807,7 @@ async def delete_history_item(request: Request):
                     pass
 
         # Also purge any residual uploaded image matching this video's job ID
-        m_job = re.search(r"(?:VidGen_[IT]2V_|MiniMaxH3_)([a-f0-9]{8})", base_name)
+        m_job = re.search(r"(?:VidGen_(?:[IT]2V|V2VC?)_|MiniMaxH3_)([a-f0-9]{8})", base_name)
         if m_job:
             cleanup_job_uploads(m_job.group(1))
 

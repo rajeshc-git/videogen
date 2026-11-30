@@ -219,6 +219,36 @@
             <span>✍️</span>
             <span>Text to Video</span>
           </button>
+
+          <!-- Video to Video Tab -->
+          <button 
+            type="button" 
+            @click="switchMode('v2v')" 
+            :class="[
+              'px-3.5 py-1 rounded-full text-xs font-semibold flex items-center gap-1.5 transition-all cursor-pointer whitespace-nowrap',
+              currentStudioMode === 'v2v'
+                ? 'bg-orange-500 text-white dark:bg-white dark:text-black shadow-sm'
+                : 'text-neutral-600 dark:text-neutral-400 hover:text-orange-600 dark:hover:text-white'
+            ]"
+            title="Video to Video with Prompt">
+            <span>🎞️</span>
+            <span>Video to Video</span>
+          </button>
+
+          <!-- Character Replace Tab -->
+          <button 
+            type="button" 
+            @click="switchMode('v2v_character')" 
+            :class="[
+              'px-3.5 py-1 rounded-full text-xs font-semibold flex items-center gap-1.5 transition-all cursor-pointer whitespace-nowrap',
+              currentStudioMode === 'v2v_character'
+                ? 'bg-orange-500 text-white dark:bg-white dark:text-black shadow-sm'
+                : 'text-neutral-600 dark:text-neutral-400 hover:text-orange-600 dark:hover:text-white'
+            ]"
+            title="Video to Video with Character Replace">
+            <span>🎭</span>
+            <span>Character Replace</span>
+          </button>
         </div>
       </div>
 
@@ -366,6 +396,54 @@
               </p>
             </div>
             <span v-if="currentStudioMode === 't2v'" class="text-orange-500 dark:text-white font-bold text-sm">✓</span>
+          </button>
+
+          <!-- Option 3: Video to Video with Prompt -->
+          <button 
+            type="button" 
+            @click="switchMode('v2v')"
+            :class="[
+              'w-full text-left p-3.5 rounded-2xl border transition-all flex items-start gap-3 relative cursor-pointer',
+              currentStudioMode === 'v2v'
+                ? 'border-orange-500 dark:border-white bg-orange-50/70 dark:bg-neutral-900 ring-2 ring-orange-500 dark:ring-white shadow-sm'
+                : 'border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-950 hover:bg-orange-50/30 dark:hover:bg-neutral-900/50'
+            ]">
+            <div class="w-9 h-9 rounded-xl bg-orange-100/70 dark:bg-neutral-800 flex items-center justify-center text-lg flex-shrink-0 shadow-sm">
+              🎞️
+            </div>
+            <div class="flex-1 min-w-0">
+              <div class="flex items-center gap-2">
+                <strong class="font-display font-bold text-sm text-black dark:text-white">Video to Video with Prompt</strong>
+              </div>
+              <p class="text-xs text-neutral-500 dark:text-neutral-400 mt-1 leading-snug">
+                Restyle or transform an uploaded video using a text prompt (MiniMax H3 Ref2VA).
+              </p>
+            </div>
+            <span v-if="currentStudioMode === 'v2v'" class="text-orange-500 dark:text-white font-bold text-sm">✓</span>
+          </button>
+
+          <!-- Option 4: Video to Video with Character Replace -->
+          <button 
+            type="button" 
+            @click="switchMode('v2v_character')"
+            :class="[
+              'w-full text-left p-3.5 rounded-2xl border transition-all flex items-start gap-3 relative cursor-pointer',
+              currentStudioMode === 'v2v_character'
+                ? 'border-orange-500 dark:border-white bg-orange-50/70 dark:bg-neutral-900 ring-2 ring-orange-500 dark:ring-white shadow-sm'
+                : 'border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-950 hover:bg-orange-50/30 dark:hover:bg-neutral-900/50'
+            ]">
+            <div class="w-9 h-9 rounded-xl bg-orange-100/70 dark:bg-neutral-800 flex items-center justify-center text-lg flex-shrink-0 shadow-sm">
+              🎭
+            </div>
+            <div class="flex-1 min-w-0">
+              <div class="flex items-center gap-2">
+                <strong class="font-display font-bold text-sm text-black dark:text-white">Video to Video with Character Replace</strong>
+              </div>
+              <p class="text-xs text-neutral-500 dark:text-neutral-400 mt-1 leading-snug">
+                Upload a video + character image + prompt to swap the character while keeping motion & audio.
+              </p>
+            </div>
+            <span v-if="currentStudioMode === 'v2v_character'" class="text-orange-500 dark:text-white font-bold text-sm">✓</span>
           </button>
         </div>
 
@@ -838,6 +916,156 @@
         </button>
       </section>
 
+      <!-- Video to Video / Character Replace Studio (MiniMax H3 Ref2VA) -->
+      <section v-else-if="currentStudioMode === 'v2v' || currentStudioMode === 'v2v_character'" class="rounded-3xl p-6 sm:p-8 bg-white/95 dark:bg-neutral-950/95 backdrop-blur-md border border-orange-200/50 dark:border-neutral-800 shadow-[0_4px_25px_-2px_rgba(249,115,22,0.06),0_2px_8px_rgba(0,0,0,0.02)] dark:shadow-card-dark space-y-6">
+
+        <!-- Ref2VA Model Status Banner (only shown if minimax_h3_ref2va model is not yet downloaded) -->
+        <div v-if="!r2vModelsReady" class="p-4 rounded-2xl border border-amber-300/70 dark:border-amber-700/60 bg-amber-50/80 dark:bg-amber-950/30 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div class="text-xs text-amber-900 dark:text-amber-200 leading-relaxed">
+            <strong>MiniMax H3 Ref2VA model not found locally.</strong> Generations will run in preview mode until <code>minimax_h3_ref2va_pruned_int8_convrot.safetensors</code> (~19.5 GB) is downloaded.
+          </div>
+          <button
+            type="button"
+            @click="triggerRef2VADownload"
+            :disabled="r2vDownloadStarted"
+            class="px-3.5 py-2 rounded-xl text-xs font-bold bg-amber-600 hover:bg-amber-700 text-white whitespace-nowrap cursor-pointer disabled:opacity-60">
+            {{ r2vDownloadStarted ? 'Downloading in Background...' : 'Download Ref2VA Model' }}
+          </button>
+        </div>
+
+        <!-- Step 1: Source Video Upload -->
+        <div class="space-y-3">
+          <div class="flex items-center justify-between">
+            <div class="flex items-center gap-3">
+              <span class="w-7 h-7 rounded-xl bg-orange-500 text-white dark:bg-white dark:text-black font-display font-bold text-sm flex items-center justify-center shadow-sm shadow-orange-500/25">1</span>
+              <div>
+                <h2 class="font-display font-bold text-base text-black dark:text-white leading-tight">Source Video</h2>
+                <p class="text-xs text-neutral-500 dark:text-neutral-400">Upload reference video (MP4, WEBM, MOV)</p>
+              </div>
+            </div>
+            <button v-if="v2vVideoPreviewUrl" type="button" @click="v2vVideoFile = null; v2vVideoPreviewUrl = ''" class="text-xs font-medium text-neutral-400 hover:text-orange-600 dark:hover:text-white cursor-pointer">
+              Remove Video
+            </button>
+          </div>
+
+          <div
+            @click="triggerV2VVideoInput"
+            @dragover.prevent="v2vVideoDragging = true"
+            @dragleave.prevent="v2vVideoDragging = false"
+            @drop.prevent="onV2VVideoDrop"
+            :class="[
+              'relative rounded-2xl border-2 border-dashed transition-all cursor-pointer overflow-hidden',
+              v2vVideoDragging ? 'border-orange-500 bg-orange-50/70 dark:bg-neutral-900' : 'border-neutral-300 dark:border-neutral-700 bg-neutral-50/70 dark:bg-neutral-900/50 hover:border-orange-400'
+            ]">
+            <input ref="v2vVideoInput" type="file" accept="video/*" class="hidden" @change="onV2VVideoSelected">
+            <div v-if="!v2vVideoPreviewUrl" class="py-10 px-4 text-center space-y-2">
+              <div class="text-3xl">🎞️</div>
+              <p class="text-sm font-semibold text-black dark:text-white">Click or drop a video here</p>
+              <p class="text-xs text-neutral-500 dark:text-neutral-400">2–15 seconds recommended at 24 fps</p>
+            </div>
+            <div v-else class="p-3 bg-black/95 flex justify-center">
+              <video :src="v2vVideoPreviewUrl" controls playsinline class="max-h-64 rounded-xl"></video>
+            </div>
+          </div>
+        </div>
+
+        <!-- Step 2: Character Reference Image (Only in Character Replace Mode) -->
+        <div v-if="currentStudioMode === 'v2v_character'" class="space-y-3 pt-2 border-t border-neutral-200 dark:border-neutral-800">
+          <div class="flex items-center justify-between">
+            <div class="flex items-center gap-3">
+              <span class="w-7 h-7 rounded-xl bg-orange-500 text-white dark:bg-white dark:text-black font-display font-bold text-sm flex items-center justify-center shadow-sm shadow-orange-500/25">2</span>
+              <div>
+                <h2 class="font-display font-bold text-base text-black dark:text-white leading-tight">Character Image</h2>
+                <p class="text-xs text-neutral-500 dark:text-neutral-400">Upload the character photo to place into the video</p>
+              </div>
+            </div>
+            <button v-if="v2vCharImagePreviewUrl" type="button" @click="v2vCharImageFile = null; v2vCharImagePreviewUrl = ''" class="text-xs font-medium text-neutral-400 hover:text-orange-600 dark:hover:text-white cursor-pointer">
+              Remove Image
+            </button>
+          </div>
+
+          <div
+            @click="triggerV2VCharInput"
+            @dragover.prevent="v2vCharDragging = true"
+            @dragleave.prevent="v2vCharDragging = false"
+            @drop.prevent="onV2VCharDrop"
+            :class="[
+              'relative rounded-2xl border-2 border-dashed transition-all cursor-pointer overflow-hidden',
+              v2vCharDragging ? 'border-orange-500 bg-orange-50/70 dark:bg-neutral-900' : 'border-neutral-300 dark:border-neutral-700 bg-neutral-50/70 dark:bg-neutral-900/50 hover:border-orange-400'
+            ]">
+            <input ref="v2vCharInput" type="file" accept="image/*" class="hidden" @change="onV2VCharSelected">
+            <div v-if="!v2vCharImagePreviewUrl" class="py-8 px-4 text-center space-y-2">
+              <div class="text-3xl">🎭</div>
+              <p class="text-sm font-semibold text-black dark:text-white">Click or drop character image here</p>
+              <p class="text-xs text-neutral-500 dark:text-neutral-400">Clear face/character reference (PNG, JPG, WEBP)</p>
+            </div>
+            <div v-else class="p-3 bg-neutral-100 dark:bg-neutral-900 flex justify-center">
+              <img :src="v2vCharImagePreviewUrl" alt="Character preview" class="max-h-56 rounded-xl object-contain">
+            </div>
+          </div>
+        </div>
+
+        <!-- Step 3: Prompt -->
+        <div class="space-y-3 pt-2 border-t border-neutral-200 dark:border-neutral-800">
+          <div class="flex items-center justify-between">
+            <div class="flex items-center gap-3">
+              <span class="w-7 h-7 rounded-xl bg-orange-500 text-white dark:bg-white dark:text-black font-display font-bold text-sm flex items-center justify-center shadow-sm shadow-orange-500/25">{{ currentStudioMode === 'v2v_character' ? '3' : '2' }}</span>
+              <div>
+                <h2 class="font-display font-bold text-base text-black dark:text-white leading-tight">Prompt</h2>
+                <p class="text-xs text-neutral-500 dark:text-neutral-400">
+                  {{ currentStudioMode === 'v2v_character' ? 'Describe how the character from <Picture 1> performs in <Video 1>' : 'Describe how to transform or restyle <Video 1>' }}
+                </p>
+              </div>
+            </div>
+            <button v-if="v2vPromptText.trim()" type="button" @click="v2vPromptText = ''" class="text-xs font-medium text-neutral-400 hover:text-orange-600 dark:hover:text-white cursor-pointer">
+              Clear Text
+            </button>
+          </div>
+          <textarea
+            v-model="v2vPromptText"
+            rows="4"
+            :placeholder="currentStudioMode === 'v2v_character' ? 'e.g. Replace the person in <Video 1> with the character in <Picture 1>, keeping the exact dance motion, lighting, and natural audio.' : 'e.g. Transform <Video 1> into a cinematic cyberpunk neon scene in the rain with matching synth audio.'"
+            class="w-full rounded-2xl p-4 sm:p-5 bg-white/90 dark:bg-neutral-900 border border-neutral-300 dark:border-neutral-700 text-black dark:text-white text-sm focus:outline-none focus:ring-2 focus:ring-orange-500/40 focus:border-orange-500 dark:focus:ring-white dark:focus:border-white transition-all resize-y placeholder:text-neutral-400 font-sans leading-relaxed shadow-sm">
+          </textarea>
+        </div>
+
+        <!-- Step 4: Aspect Ratio & Duration -->
+        <div class="flex flex-wrap items-center justify-between gap-4 pt-2 border-t border-neutral-200 dark:border-neutral-800">
+          <div class="flex items-center gap-2">
+            <label class="text-xs font-bold text-neutral-600 dark:text-neutral-400">Aspect:</label>
+            <select v-model="v2vAspectRatio" class="rounded-xl px-3 py-1.5 bg-white/90 dark:bg-neutral-900 border border-neutral-300 dark:border-neutral-700 text-xs font-bold text-black dark:text-white focus:outline-none focus:border-orange-500 cursor-pointer shadow-sm">
+              <option value="16:9">16:9 (1344 × 768)</option>
+              <option value="9:16">9:16 (768 × 1344)</option>
+              <option value="1:1">1:1 (960 × 960)</option>
+            </select>
+          </div>
+          <div class="flex items-center gap-2">
+            <label class="text-xs font-bold text-neutral-600 dark:text-neutral-400">Duration:</label>
+            <select v-model="v2vDurationSec" class="rounded-xl px-3 py-1.5 bg-white/90 dark:bg-neutral-900 border border-neutral-300 dark:border-neutral-700 text-xs font-bold text-black dark:text-white focus:outline-none focus:border-orange-500 cursor-pointer shadow-sm">
+              <option value="3">3 Seconds</option>
+              <option value="5">5 Seconds</option>
+              <option value="8">8 Seconds</option>
+              <option value="10">10 Seconds</option>
+              <option value="15">15 Seconds</option>
+            </select>
+          </div>
+        </div>
+
+        <!-- Start Button -->
+        <button
+          type="button"
+          @click="startV2VGeneration"
+          :disabled="!v2vVideoFile || (currentStudioMode === 'v2v_character' && !v2vCharImageFile) || isGenerating"
+          :class="[
+            'w-full py-4 rounded-2xl font-display font-extrabold text-base sm:text-lg flex items-center justify-center transition-all duration-200 cursor-pointer',
+            (!v2vVideoFile || (currentStudioMode === 'v2v_character' && !v2vCharImageFile) || isGenerating)
+              ? 'bg-neutral-200 dark:bg-neutral-800 text-neutral-400 dark:text-neutral-500 cursor-not-allowed shadow-none'
+              : 'bg-orange-500 hover:bg-orange-600 text-white dark:bg-white dark:text-black dark:hover:bg-neutral-100 shadow-[0_6px_22px_-2px_rgba(249,115,22,0.45)] dark:shadow-btn-white active:scale-[0.99]'
+          ]">
+          <span>{{ isGenerating ? 'Generating Video & Audio...' : 'Start' }}</span>
+        </button>
+      </section>
+
       <!-- Recent Activity (All Generations with Play, Download, Trash Delete & Clear All Button) -->
       <section v-if="historyList.length > 0" class="rounded-3xl p-6 sm:p-7 bg-white/95 dark:bg-neutral-950/95 backdrop-blur-md border border-orange-200/50 dark:border-neutral-800 shadow-[0_4px_25px_-2px_rgba(249,115,22,0.06),0_2px_8px_rgba(0,0,0,0.02)] dark:shadow-card-dark transition-all">
         <div class="flex items-center justify-between mb-4 pb-3 border-b border-neutral-200 dark:border-neutral-800">
@@ -1090,6 +1318,8 @@
         const readyModelsCount = computed(() => modelsList.value.filter(m => m.exists).length);
         const totalModelsCount = computed(() => modelsList.value.length);
         const allModelsReady = computed(() => totalModelsCount.value > 0 && readyModelsCount.value === totalModelsCount.value);
+        const r2vModelsReady = ref(false);
+        const r2vDownloadStarted = ref(false);
 
         // Aspect Ratio Selection (Gemini Option A: Original Ratio Default)
         const selectedAspectRatio = ref('original');
@@ -1100,12 +1330,25 @@
           return 'Original (Native Proportions)';
         });
 
-        // Studio Navigation & Mode State: 'i2v' (Default) or 't2v' (Text to Video)
+        // Studio Navigation & Mode State: 'i2v' (Default), 't2v', 'v2v', 'v2v_character'
         const studioDrawerOpen = ref(false);
         const currentStudioMode = ref('i2v');
         const t2vPromptText = ref('');
         const t2vAspectRatio = ref('16:9');
         const t2vDurationSec = ref('5');
+
+        // Video-to-Video & Character Replace State
+        const v2vVideoFile = ref(null);
+        const v2vVideoPreviewUrl = ref('');
+        const v2vVideoInput = ref(null);
+        const v2vVideoDragging = ref(false);
+        const v2vCharImageFile = ref(null);
+        const v2vCharImagePreviewUrl = ref('');
+        const v2vCharInput = ref(null);
+        const v2vCharDragging = ref(false);
+        const v2vPromptText = ref('');
+        const v2vAspectRatio = ref('16:9');
+        const v2vDurationSec = ref('5');
 
         function switchMode(m) {
           if (currentStudioMode.value !== m) {
@@ -1120,7 +1363,9 @@
         }
 
         const activeAspectRatioDisplay = computed(() => {
-          return currentStudioMode.value === 't2v' ? t2vAspectRatio.value : selectedAspectRatio.value;
+          if (currentStudioMode.value === 't2v') return t2vAspectRatio.value;
+          if (currentStudioMode.value === 'v2v' || currentStudioMode.value === 'v2v_character') return v2vAspectRatio.value;
+          return selectedAspectRatio.value;
         });
 
         // Studio State: EMPTY textarea by default
@@ -1202,6 +1447,11 @@
           imagePreviewUrl.value = '';
           promptText.value = '';
           t2vPromptText.value = '';
+          v2vVideoFile.value = null;
+          v2vVideoPreviewUrl.value = '';
+          v2vCharImageFile.value = null;
+          v2vCharImagePreviewUrl.value = '';
+          v2vPromptText.value = '';
           fetchHistory();
         }
 
@@ -1214,10 +1464,75 @@
             comfyOnline.value = data.comfy && data.comfy.online;
             if (data.models) {
               modelsList.value = data.models.models || [];
+              r2vModelsReady.value = !!data.models.r2v_ready;
             }
           } catch (e) {
             console.error(e);
           }
+        }
+
+        async function triggerRef2VADownload() {
+          r2vDownloadStarted.value = true;
+          try {
+            const fd = new FormData();
+            fd.append('model_name', 'minimax_h3_ref2va_pruned_int8_convrot.safetensors');
+            await fetch('/api/models/download', { method: 'POST', body: fd });
+          } catch (e) {
+            console.error(e);
+            r2vDownloadStarted.value = false;
+          }
+        }
+
+        function triggerV2VVideoInput() {
+          if (v2vVideoInput.value) v2vVideoInput.value.click();
+        }
+
+        function onV2VVideoSelected(e) {
+          const file = e.target.files && e.target.files[0];
+          if (file) handleV2VVideoFile(file);
+        }
+
+        function onV2VVideoDrop(e) {
+          v2vVideoDragging.value = false;
+          const file = e.dataTransfer.files && e.dataTransfer.files[0];
+          if (file) handleV2VVideoFile(file);
+        }
+
+        function handleV2VVideoFile(file) {
+          if (!file.type.startsWith('video/')) {
+            alert('Please select a valid video file (MP4, WEBM, MOV).');
+            return;
+          }
+          v2vVideoFile.value = file;
+          v2vVideoPreviewUrl.value = URL.createObjectURL(file);
+        }
+
+        function triggerV2VCharInput() {
+          if (v2vCharInput.value) v2vCharInput.value.click();
+        }
+
+        function onV2VCharSelected(e) {
+          const file = e.target.files && e.target.files[0];
+          if (file) handleV2VCharFile(file);
+        }
+
+        function onV2VCharDrop(e) {
+          v2vCharDragging.value = false;
+          const file = e.dataTransfer.files && e.dataTransfer.files[0];
+          if (file) handleV2VCharFile(file);
+        }
+
+        function handleV2VCharFile(file) {
+          if (!file.type.startsWith('image/')) {
+            alert('Please select an image file (PNG, JPG, WEBP).');
+            return;
+          }
+          v2vCharImageFile.value = file;
+          const reader = new FileReader();
+          reader.onload = (ev) => {
+            v2vCharImagePreviewUrl.value = ev.target.result;
+          };
+          reader.readAsDataURL(file);
         }
 
         async function fetchHistory() {
@@ -1570,6 +1885,55 @@
           }
         }
 
+        // Video to Video & Character Replace Generation (MiniMax H3 Ref2VA)
+        async function startV2VGeneration() {
+          if (!v2vVideoFile.value) {
+            alert('Please upload a source video first.');
+            return;
+          }
+          if (currentStudioMode.value === 'v2v_character' && !v2vCharImageFile.value) {
+            alert('Please upload a character reference image.');
+            return;
+          }
+
+          initAudioContext();
+          requestNotificationPermission();
+
+          isGenerating.value = true;
+          videoUrl.value = '';
+          jobProgress.value = 5;
+          jobStepDetail.value = `Uploading video & initializing ${v2vAspectRatio.value} pipeline...`;
+
+          updateFaviconProgress(5);
+          document.title = '(5%) ⏳ VidGen';
+          window.scrollTo({ top: 0, behavior: 'smooth' });
+
+          const fd = new FormData();
+          fd.append('generation_type', currentStudioMode.value);
+          fd.append('video', v2vVideoFile.value);
+          if (currentStudioMode.value === 'v2v_character' && v2vCharImageFile.value) {
+            fd.append('image', v2vCharImageFile.value);
+          }
+          fd.append('prompt', v2vPromptText.value.trim());
+          fd.append('duration', v2vDurationSec.value);
+          fd.append('aspect_ratio', v2vAspectRatio.value);
+          fd.append('mode', r2vModelsReady.value ? 'auto' : 'demo');
+
+          try {
+            const res = await fetch('/api/generate', { method: 'POST', body: fd });
+            const d = await res.json();
+            currentJobId.value = d.job_id;
+
+            if (pollTimer) clearInterval(pollTimer);
+            pollTimer = setInterval(pollJob, 500);
+          } catch (e) {
+            alert('Generation error: ' + e.message);
+            isGenerating.value = false;
+            restoreDefaultFavicon();
+            document.title = 'VidGen';
+          }
+        }
+
         // Text to Video Generation (New Dedicated Mode)
         async function startT2VGeneration() {
           if (!t2vPromptText.value.trim()) {
@@ -1596,6 +1960,55 @@
           fd.append('duration', t2vDurationSec.value);
           fd.append('aspect_ratio', t2vAspectRatio.value);
           fd.append('mode', allModelsReady.value ? 'auto' : 'demo');
+
+          try {
+            const res = await fetch('/api/generate', { method: 'POST', body: fd });
+            const d = await res.json();
+            currentJobId.value = d.job_id;
+
+            if (pollTimer) clearInterval(pollTimer);
+            pollTimer = setInterval(pollJob, 500);
+          } catch (e) {
+            alert('Generation error: ' + e.message);
+            isGenerating.value = false;
+            restoreDefaultFavicon();
+            document.title = 'VidGen';
+          }
+        }
+
+        // Video to Video & Character Replace Generation (MiniMax H3 Ref2VA)
+        async function startV2VGeneration() {
+          if (!v2vVideoFile.value) {
+            alert('Please upload a source video first.');
+            return;
+          }
+          if (currentStudioMode.value === 'v2v_character' && !v2vCharImageFile.value) {
+            alert('Please upload a character reference image.');
+            return;
+          }
+
+          initAudioContext();
+          requestNotificationPermission();
+
+          isGenerating.value = true;
+          videoUrl.value = '';
+          jobProgress.value = 5;
+          jobStepDetail.value = `Uploading video & initializing ${v2vAspectRatio.value} pipeline...`;
+
+          updateFaviconProgress(5);
+          document.title = '(5%) ⏳ VidGen';
+          window.scrollTo({ top: 0, behavior: 'smooth' });
+
+          const fd = new FormData();
+          fd.append('generation_type', currentStudioMode.value);
+          fd.append('video', v2vVideoFile.value);
+          if (currentStudioMode.value === 'v2v_character' && v2vCharImageFile.value) {
+            fd.append('image', v2vCharImageFile.value);
+          }
+          fd.append('prompt', v2vPromptText.value.trim());
+          fd.append('duration', v2vDurationSec.value);
+          fd.append('aspect_ratio', v2vAspectRatio.value);
+          fd.append('mode', r2vModelsReady.value ? 'auto' : 'demo');
 
           try {
             const res = await fetch('/api/generate', { method: 'POST', body: fd });
@@ -1786,6 +2199,27 @@
           clearHistory,
           startGeneration,
           startT2VGeneration,
+          startV2VGeneration,
+          r2vModelsReady,
+          r2vDownloadStarted,
+          triggerRef2VADownload,
+          v2vVideoFile,
+          v2vVideoPreviewUrl,
+          v2vVideoInput,
+          v2vVideoDragging,
+          triggerV2VVideoInput,
+          onV2VVideoSelected,
+          onV2VVideoDrop,
+          v2vCharImageFile,
+          v2vCharImagePreviewUrl,
+          v2vCharInput,
+          v2vCharDragging,
+          triggerV2VCharInput,
+          onV2VCharSelected,
+          onV2VCharDrop,
+          v2vPromptText,
+          v2vAspectRatio,
+          v2vDurationSec,
           studioDrawerOpen,
           currentStudioMode,
           t2vPromptText,

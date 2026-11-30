@@ -2,7 +2,7 @@ import os
 import time
 import threading
 import requests
-from minimax_h3_bridge import REQUIRED_MODELS
+from minimax_h3_bridge import REQUIRED_MODELS, R2V_MODELS
 
 # Global download state
 active_download = {
@@ -95,7 +95,7 @@ def start_model_download(model_name: str) -> dict:
     if active_download["is_downloading"]:
         return {"success": False, "message": f"Already downloading {active_download['model_name']}"}
 
-    target_info = next((m for m in REQUIRED_MODELS if m["name"] == model_name), None)
+    target_info = next((m for m in (REQUIRED_MODELS + R2V_MODELS) if m["name"] == model_name), None)
     if not target_info:
         return {"success": False, "message": f"Model {model_name} not found in required list"}
 

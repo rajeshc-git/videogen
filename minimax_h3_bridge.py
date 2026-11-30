@@ -9,10 +9,10 @@ from PIL import Image
 
 COMFY_HOST = "127.0.0.1:8188"
 COMFY_URL = f"http://{COMFY_HOST}"
-USER_HOME = os.path.expanduser("~")
-DEFAULT_COMFY_SHARED = os.path.join(USER_HOME, "AppData", "Local", "Comfy-Desktop", "ComfyUI-Shared")
-SHARED_MODELS_PATH = os.environ.get("COMFY_MODELS_PATH", os.path.join(DEFAULT_COMFY_SHARED, "models"))
-SHARED_OUTPUT_PATH = os.environ.get("COMFY_OUTPUT_PATH", os.path.join(DEFAULT_COMFY_SHARED, "output"))
+TEMPLATE_PATH = r"C:\Users\ABI-AI\AppData\Local\Comfy-Desktop\ComfyUI-Installs\RAJESH\standalone-env\Lib\site-packages\comfyui_workflow_templates_json\templates\video_minimax_h3_i2v.json"
+SHARED_MODELS_PATH = r"C:\Users\ABI-AI\AppData\Local\Comfy-Desktop\ComfyUI-Shared\models"
+SHARED_OUTPUT_PATH = r"C:\Users\ABI-AI\AppData\Local\Comfy-Desktop\ComfyUI-Shared\output"
+SHARED_INPUT_PATH = r"C:\Users\ABI-AI\AppData\Local\Comfy-Desktop\ComfyUI-Shared\input"
 
 REQUIRED_MODELS = [
     {
@@ -58,11 +58,29 @@ REQUIRED_MODELS = [
     }
 ]
 
-def check_models_status():
-    """Checks which MiniMax H3 models exist on disk."""
+R2V_MODELS = [
+    {
+        "name": "minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+        "category": "diffusion_models",
+        "target_dir": os.path.join(SHARED_MODELS_PATH, "diffusion_models"),
+        "url": "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+        "size_gb": 19.53,
+        "desc": "MiniMax H3 Ref2VA Diffusion Model (Video-to-Video & Character Replace)"
+    },
+    {
+        "name": "minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors",
+        "category": "loras",
+        "target_dir": os.path.join(SHARED_MODELS_PATH, "loras"),
+        "url": "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/loras/minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors",
+        "size_gb": 1.82,
+        "desc": "MiniMax H3 Ref2V Turbo 4-Step LoRA (Optional Speedup)"
+    }
+]
+
+def _inspect_model_list(model_defs):
     status = []
-    all_ready = True
-    for m in REQUIRED_MODELS:
+    ready = True
+    for m in model_defs:
         candidate_names = [m["name"]] + m.get("alt_names", [])
         found_name = m["name"]
         exists = False
@@ -73,7 +91,7 @@ def check_models_status():
             c_path = os.path.join(m["target_dir"], c_name)
             if os.path.exists(c_path):
                 s = os.path.getsize(c_path)
-                if s > 1024 * 1024 * 50: # at least 50MB
+                if s > 1024 * 1024 * 50:  # at least 50MB
                     exists = True
                     size_on_disk = s
                     found_name = c_name
@@ -90,8 +108,23 @@ def check_models_status():
             "path": found_path
         })
         if not exists:
-            all_ready = False
-    return {"all_ready": all_ready, "models": status}
+            ready = False
+    return ready, status
+
+def check_models_status():
+    """Checks which MiniMax H3 models exist on disk."""
+    all_ready, status = _inspect_model_list(REQUIRED_MODELS)
+    _, r2v_status = _inspect_model_list(R2V_MODELS)
+    # R2V requires the ref2va diffusion model + shared encoder/VAEs; the 4-step LoRA is optional
+    ref2va_model_ready = r2v_status[0]["exists"]
+    shared_ready = all(m["exists"] for m in status if m["category"] in ("text_encoders", "vae"))
+    r2v_ready = ref2va_model_ready and shared_ready
+    return {
+        "all_ready": all_ready,
+        "models": status,
+        "r2v_ready": r2v_ready,
+        "r2v_models": r2v_status,
+    }
 
 def check_comfy_online():
     """Verifies ComfyUI server is reachable."""
@@ -195,31 +228,15 @@ def upload_image_to_comfy(image_path: str) -> str:
             return filename
         raise Exception(f"ComfyUI upload failed: {r.text}")
 
-def build_minimax_h3_prompt(uploaded_filename: str, prompt_text: str, duration_sec: int = 5, seed: int = None, width: int = 768, height: int = 1344):
+def build_minimax_h3_prompt(uploaded_filename: str = None, prompt_text: str = "", duration_sec: int = 5, seed: int = None, width: int = 768, height: int = 1344, filename_prefix: str = None):
     """
     Converts the official MiniMax H3 template into a runnable ComfyUI API prompt payload.
+    Supports both Image-to-Video (when uploaded_filename is given) and pure Text-to-Video.
     """
     if seed is None:
         seed = int(time.time() * 1000) % 1000000000000000
 
-    # MiniMax H3 native API workflow graph:
-    # 1. LoadImage (user uploaded image)
-    # 2. MiniMaxH3ImageToVideo (processes positive prompt, first_frame, resolution, duration)
-    # 3. UNETLoader (minimax_h3_fl2va_pruned_int8_convrot)
-    # 4. CLIPLoader (qwen3vl_32b_minimax_h3_nvfp4_awq, type: minimax)
-    # 5. LoraLoaderModelOnly (turbo 8-step LoRA)
-    # 6. BasicGuider + KSamplerSelect + BasicScheduler + SamplerCustomAdvanced
-    # 7. VAEDecode (video) + VAEDecodeAudio (audio)
-    # 8. CreateVideo (combines video frames + native stereo audio)
-    # 9. SaveVideo (saves mp4 to output directory)
     workflow = {
-        "1": {
-            "inputs": {
-                "image": uploaded_filename,
-                "upload": "image"
-            },
-            "class_type": "LoadImage"
-        },
         "2": {
             "inputs": {
                 "unet_name": "minimax_h3_fl2va_pruned_int8_convrot.safetensors",
@@ -262,7 +279,6 @@ def build_minimax_h3_prompt(uploaded_filename: str, prompt_text: str, duration_s
                 "width": width,
                 "height": height,
                 "length": max(5, round(duration_sec * 24)) + (5 - (max(5, round(duration_sec * 24)) % 17)) % 17,
-                "first_frame": ["1", 0]
             },
             "class_type": "MiniMaxH3ImageToVideo"
         },
@@ -330,10 +346,204 @@ def build_minimax_h3_prompt(uploaded_filename: str, prompt_text: str, duration_s
         "16": {
             "inputs": {
                 "video": ["15", 0],
-                "filename_prefix": "VideoGen_MiniMaxH3",
+                "filename_prefix": filename_prefix or ("VidGen_T2V" if not uploaded_filename else "VidGen_I2V"),
                 "format": "auto"
             },
             "class_type": "SaveVideo"
         }
     }
+
+    if uploaded_filename:
+        workflow["1"] = {
+            "inputs": {
+                "image": uploaded_filename,
+                "upload": "image"
+            },
+            "class_type": "LoadImage"
+        }
+        workflow["7"]["inputs"]["first_frame"] = ["1", 0]
+
+    return workflow
+
+
+def upload_video_to_comfy(video_path: str) -> str:
+    """Uploads a video file to ComfyUI /upload/image endpoint into its input folder."""
+    ext = os.path.splitext(video_path)[1].lower() or ".mp4"
+    mime = "video/webm" if ext == ".webm" else ("video/x-matroska" if ext == ".mkv" else "video/mp4")
+    with open(video_path, "rb") as f:
+        filename = f"videogen_{int(time.time())}_{os.path.basename(video_path)}"
+        files = {"image": (filename, f, mime)}
+        r = requests.post(f"{COMFY_URL}/upload/image", files=files, timeout=60)
+        if r.status_code == 200:
+            data = r.json()
+            return data.get("name", filename)
+        raise Exception(f"ComfyUI video upload failed: {r.text}")
+
+
+def format_r2v_prompt(prompt_text: str, has_character_image: bool) -> str:
+    """Ensures MiniMax H3 R2V reference tags (<Video 1>, <Picture 1>) are present."""
+    clean = (prompt_text or "").strip()
+    if has_character_image:
+        if "<Picture 1>" not in clean and "<Video 1>" not in clean:
+            return f"Replace the character in <Video 1> with the character from <Picture 1>. {clean}".strip()
+        return clean
+    if "<Video 1>" not in clean:
+        return f"Based on <Video 1>, {clean}".strip() if clean else "Recreate <Video 1> with smooth cinematic motion and synchronized audio."
+    return clean
+
+
+def build_minimax_h3_r2v_prompt(
+    uploaded_video_filename: str,
+    uploaded_image_filename: str = None,
+    prompt_text: str = "",
+    duration_sec: int = 5,
+    seed: int = None,
+    width: int = 1344,
+    height: int = 768,
+    filename_prefix: str = None,
+):
+    """
+    Builds a ComfyUI API workflow using MiniMaxH3ReferenceToVideo (ref2va)
+    for Video-to-Video with Prompt and Video-to-Video with Character Replace.
+    """
+    if seed is None:
+        seed = int(time.time() * 1000) % 1000000000000000
+
+    turbo_lora_name = "minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors"
+    has_turbo_lora = os.path.exists(os.path.join(SHARED_MODELS_PATH, "loras", turbo_lora_name))
+    steps = 4 if has_turbo_lora else 20
+
+    formatted_prompt = format_r2v_prompt(prompt_text, bool(uploaded_image_filename))
+    video_vae_name = (
+        "minimax_h3_video_vae_int8_convrot.safetensors"
+        if os.path.exists(os.path.join(SHARED_MODELS_PATH, "vae", "minimax_h3_video_vae_int8_convrot.safetensors"))
+        else "minimax_h3_video_vae_fp16.safetensors"
+    )
+
+    r2v_inputs = {
+        "clip": ["3", 0],
+        "vae": ["4", 0],
+        "audio_vae": ["5", 0],
+        "prompt": formatted_prompt,
+        "width": width,
+        "height": height,
+        "length": max(5, round(duration_sec * 24)) + (5 - (max(5, round(duration_sec * 24)) % 17)) % 17,
+        "ref_image_size": "match",
+        "ref_videos.ref_video_0": ["18", 0],
+        "ref_video_audios.ref_video_audio_0": ["18", 1],
+    }
+
+    workflow = {
+        "2": {
+            "inputs": {
+                "unet_name": "minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+                "weight_dtype": "default",
+            },
+            "class_type": "UNETLoader",
+        },
+        "3": {
+            "inputs": {
+                "clip_name": "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+                "type": "minimax",
+            },
+            "class_type": "CLIPLoader",
+        },
+        "4": {
+            "inputs": {"vae_name": video_vae_name},
+            "class_type": "VAELoader",
+        },
+        "5": {
+            "inputs": {"vae_name": "minimax_h3_audio_vae_fp32.safetensors"},
+            "class_type": "VAELoader",
+        },
+        "17": {
+            "inputs": {"file": uploaded_video_filename},
+            "class_type": "LoadVideo",
+        },
+        "18": {
+            "inputs": {"video": ["17", 0]},
+            "class_type": "GetVideoComponents",
+        },
+        "7": {
+            "inputs": r2v_inputs,
+            "class_type": "MiniMaxH3ReferenceToVideo",
+        },
+        "8": {
+            "inputs": {"sampler_name": "res_multistep"},
+            "class_type": "KSamplerSelect",
+        },
+        "9": {
+            "inputs": {
+                "model": ["6", 0] if has_turbo_lora else ["2", 0],
+                "scheduler": "simple",
+                "steps": steps,
+                "denoise": 1.0,
+            },
+            "class_type": "BasicScheduler",
+        },
+        "10": {
+            "inputs": {
+                "model": ["6", 0] if has_turbo_lora else ["2", 0],
+                "conditioning": ["7", 0],
+            },
+            "class_type": "BasicGuider",
+        },
+        "11": {
+            "inputs": {"noise_seed": seed},
+            "class_type": "RandomNoise",
+        },
+        "12": {
+            "inputs": {
+                "noise": ["11", 0],
+                "guider": ["10", 0],
+                "sampler": ["8", 0],
+                "sigmas": ["9", 0],
+                "latent_image": ["7", 1],
+            },
+            "class_type": "SamplerCustomAdvanced",
+        },
+        "13": {
+            "inputs": {"samples": ["12", 0], "vae": ["4", 0]},
+            "class_type": "VAEDecode",
+        },
+        "14": {
+            "inputs": {"samples": ["12", 1], "vae": ["5", 0]},
+            "class_type": "VAEDecodeAudio",
+        },
+        "15": {
+            "inputs": {
+                "images": ["13", 0],
+                "audio": ["14", 0],
+                "fps": 24.0,
+                "codec": "auto",
+            },
+            "class_type": "CreateVideo",
+        },
+        "16": {
+            "inputs": {
+                "video": ["15", 0],
+                "filename_prefix": filename_prefix or ("VidGen_V2VC" if uploaded_image_filename else "VidGen_V2V"),
+                "format": "auto",
+            },
+            "class_type": "SaveVideo",
+        },
+    }
+
+    if has_turbo_lora:
+        workflow["6"] = {
+            "inputs": {
+                "model": ["2", 0],
+                "lora_name": turbo_lora_name,
+                "strength_model": 1.0,
+            },
+            "class_type": "LoraLoaderModelOnly",
+        }
+
+    if uploaded_image_filename:
+        workflow["1"] = {
+            "inputs": {"image": uploaded_image_filename, "upload": "image"},
+            "class_type": "LoadImage",
+        }
+        workflow["7"]["inputs"]["ref_images.ref_image_0"] = ["1", 0]
+
     return workflow
