@@ -36,6 +36,7 @@ from minimax_h3_bridge import (
     check_comfy_online,
     prepare_image_for_minimax,
     prepare_9_16_image,
+    prepare_video_for_minimax,
     upload_image_to_comfy,
     upload_video_to_comfy,
     build_minimax_h3_prompt,
@@ -83,15 +84,24 @@ def cleanup_job_uploads(job_id: str, comfy_filename: Optional[str] = None, comfy
                 except Exception as e:
                     print(f"Warning: could not remove ComfyUI input file {f}: {e}")
 
+SILENT_AUDIO_SUFFIX = " Audio: silent, completely quiet, no speech, no talking, no vocals, no background chatter, no music."
+_AUDIO_INTENT_RE = re.compile(
+    r'(\b(audio|sound|music|song|sing|singing|voice|vocal|vocals|speak|speaks|speaking|talk|talking|dialogue|speech|ambient|ambience|atmosphere|sfx|soundtrack|beat|synth|piano|guitar|violin|orchestra|wind|rain|thunder|noise|whisper|laugh|cry|hindi|bengali|english|arabic|spanish|french|japanese|korean|chinese)\b|<audio|["\u201c\u201d])',
+    re.IGNORECASE,
+)
+
 def prepare_prompt_for_minimax(prompt: str) -> str:
     """
-    Passes user prompt directly to MiniMax H3 and Qwen3-VL 32B 100% raw.
-    If the prompt is empty, it returns an empty string without injecting any
-    hardcoded fallback words.
+    If the user explicitly asks for audio/vocals/music/ambient/dialogue, passes the
+    prompt raw. Otherwise appends a strict silent-audio instruction so MiniMax H3
+    does not hallucinate random background chatter or gibberish speech.
     """
-    if not prompt:
-        return ""
-    return prompt.strip()
+    clean = (prompt or "").strip()
+    if not clean:
+        return SILENT_AUDIO_SUFFIX.strip()
+    if _AUDIO_INTENT_RE.search(clean):
+        return clean
+    return f"{clean}{SILENT_AUDIO_SUFFIX}"
 
 app = FastAPI(title="VideoGen Studio - MiniMax H3 Native Audio & Video")
 
@@ -350,9 +360,19 @@ async def run_generation_task(
             if is_r2v:
                 if not source_video_path or not os.path.exists(source_video_path):
                     raise Exception("Source video file is required for Video-to-Video mode.")
+                job["step"] = "Optimizing reference video (24fps & MiniMax canvas)..."
+                job["progress"] = 8
+                prepared_video_path = os.path.join(UPLOADS_DIR, f"{job_id}_video_prepared.mp4")
+                upload_vid_path = prepare_video_for_minimax(
+                    source_video_path,
+                    prepared_video_path,
+                    duration_sec=duration,
+                    max_w=max(target_w, target_h),
+                    max_h=max(target_w, target_h),
+                )
                 job["step"] = "Uploading reference video to ComfyUI..."
-                job["progress"] = 10
-                comfy_video_filename = upload_video_to_comfy(source_video_path)
+                job["progress"] = 12
+                comfy_video_filename = upload_video_to_comfy(upload_vid_path)
 
                 if generation_type == "v2v_character" and formatted_image_path and os.path.exists(formatted_image_path):
                     job["step"] = "Uploading character reference image to ComfyUI..."
@@ -689,7 +709,12 @@ async def get_history():
 
             p_text = info.get("prompt", "")
             if p_text:
-                p_text = p_text.replace(" Audio: silent, quiet natural ambient background, no speech, no vocals, no music.", "").strip()
+                p_text = (
+                    p_text.replace(SILENT_AUDIO_SUFFIX, "")
+                    .replace(SILENT_AUDIO_SUFFIX.strip(), "")
+                    .replace(" Audio: silent, quiet natural ambient background, no speech, no vocals, no music.", "")
+                    .strip()
+                )
 
             gen_time = info.get("generation_time")
             gen_time_str = info.get("generation_time_str")

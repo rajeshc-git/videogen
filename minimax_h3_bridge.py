@@ -2,6 +2,7 @@ import os
 import json
 import uuid
 import time
+import subprocess
 import requests
 import asyncio
 # pyrefly: ignore[missing-import]
@@ -366,6 +367,58 @@ def build_minimax_h3_prompt(uploaded_filename: str = None, prompt_text: str = ""
     return workflow
 
 
+def prepare_video_for_minimax(input_video_path: str, output_video_path: str, duration_sec: int = 5, max_w: int = 1344, max_h: int = 1344) -> str:
+    """
+    Pre-processes the uploaded reference video with FFmpeg before ComfyUI GetVideoComponents:
+    - Trims to min(duration_sec, 15) seconds (MiniMax H3 R2V max)
+    - Resamples to 24 fps
+    - Scales down (preserving aspect ratio, never upscaling) to fit within max_w x max_h
+    Prevents ComfyUI GetVideoComponents from decoding 4K/long videos into 30+ GB of System RAM.
+    """
+    clip_sec = max(1, min(int(duration_sec or 5), 15))
+    os.makedirs(os.path.dirname(os.path.abspath(output_video_path)), exist_ok=True)
+    # Keep aspect ratio, cap bounding box to max_w x max_h, ensure even dimensions for libx264
+    vf = (
+        f"fps=24,"
+        f"scale='min({max_w},iw)':'min({max_h},ih)':force_original_aspect_ratio=decrease,"
+        f"scale=trunc(iw/2)*2:trunc(ih/2)*2"
+    )
+    cmd = [
+        "ffmpeg", "-y",
+        "-i", input_video_path,
+        "-t", str(clip_sec),
+        "-vf", vf,
+        "-c:v", "libx264",
+        "-preset", "fast",
+        "-crf", "18",
+        "-pix_fmt", "yuv420p",
+        "-c:a", "aac",
+        "-b:a", "192k",
+        "-movflags", "+faststart",
+        output_video_path,
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode == 0 and os.path.exists(output_video_path) and os.path.getsize(output_video_path) > 1024:
+        return output_video_path
+    # Fallback if source has no audio or unusual stream: retry without audio mapping issues
+    cmd_no_audio = [
+        "ffmpeg", "-y",
+        "-i", input_video_path,
+        "-t", str(clip_sec),
+        "-vf", vf,
+        "-an",
+        "-c:v", "libx264",
+        "-preset", "fast",
+        "-crf", "18",
+        "-pix_fmt", "yuv420p",
+        output_video_path,
+    ]
+    res2 = subprocess.run(cmd_no_audio, capture_output=True, text=True)
+    if res2.returncode == 0 and os.path.exists(output_video_path) and os.path.getsize(output_video_path) > 1024:
+        return output_video_path
+    return input_video_path
+
+
 def upload_video_to_comfy(video_path: str) -> str:
     """Uploads a video file to ComfyUI /upload/image endpoint into its input folder."""
     ext = os.path.splitext(video_path)[1].lower() or ".mp4"
@@ -388,7 +441,7 @@ def format_r2v_prompt(prompt_text: str, has_character_image: bool) -> str:
             return f"Replace the character in <Video 1> with the character from <Picture 1>. {clean}".strip()
         return clean
     if "<Video 1>" not in clean:
-        return f"Based on <Video 1>, {clean}".strip() if clean else "Recreate <Video 1> with smooth cinematic motion and synchronized audio."
+        return f"Based on <Video 1>, {clean}".strip() if clean else "Recreate <Video 1> with smooth cinematic motion."
     return clean
 
 
